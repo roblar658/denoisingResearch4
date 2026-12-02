@@ -44,7 +44,7 @@ from rof_denoise import (
 REGIME_LABELS = {
     "bregman_calibrated_rof": "KLT-Bregman + Wiener-NLM",
     "impulse_tv_l1": "Bitpacked SWAR + TV-L1",
-    "spectral_notch_rof": "rFFT Notch + Bregman-ROF",
+    "spectral_notch_rof": "Harmonisk rFFT Notch + Bregman",
     "homomorphic_speckle": "Heteroskedastisk KLT-Bregman",
     "anscombe_poisson": "Anscombe VST + Bregman",
     "tgv2": "2. ordens TGV",
@@ -300,22 +300,26 @@ def bregman_rof_denoise(
     orig_dtype = orig.dtype if np.issubdtype(orig.dtype, np.floating) else np.float32
     arr = orig.astype(np.float32, copy=False)
 
-    # Automatic Huber Winsorization for heavy-tailed (Laplace) noise:
-    # Soft-clamps extreme >1.85*sigma outliers around a fast 2-step pilot so
-    # dark low-contrast details are preserved instead of washed out by outlier pull.
-    if allow_huber and clip_01 and target_std is None and _heavy_tail_ratio(arr) > 2.50:
-        pilot, p_info = bregman_rof_denoise(
-            arr,
-            bregman_mult=3.0,
-            max_steps=2,
-            use_klt=use_klt,
-            guided_chroma=False,
-            clip_01=True,
-            allow_huber=False,
-        )
-        if p_info.estimated_std > 0.04:
-            tau_h = np.float32(1.85 * p_info.estimated_std)
-            arr = np.clip(pilot + tau_h * np.tanh((arr - pilot) / tau_h), 0.0, 1.0).astype(np.float32)
+    # Automatic 2-Stage Winsorized KLT-Bregman:
+    # Triggers for heavy-tailed (Laplace, Q90/Q50 > 2.50) OR extreme noise (est > 0.22).
+    # Adapts clamping width to kurtosis (1.45*sigma for sub-Gaussian Uniform, 1.85*sigma otherwise).
+    if allow_huber and clip_01 and target_std is None:
+        tail_r = _heavy_tail_ratio(arr)
+        est_init = estimate_noise_std_calibrated(arr) if (arr.shape[0] >= 3 and arr.shape[1] >= 3) else 0.0
+        if tail_r > 2.50 or est_init > 0.22:
+            pilot, p_info = bregman_rof_denoise(
+                arr,
+                bregman_mult=3.1,
+                max_steps=2,
+                use_klt=use_klt,
+                guided_chroma=False,
+                clip_01=True,
+                allow_huber=False,
+            )
+            if p_info.estimated_std > 0.04:
+                tau_mult = 1.45 if tail_r < 2.41 else 1.85
+                tau_h = np.float32(tau_mult * p_info.estimated_std)
+                arr = np.clip(pilot + tau_h * np.tanh((arr - pilot) / tau_h), 0.0, 1.0).astype(np.float32)
 
     if arr.ndim == 2:
         u_chw, ests, w_eff, w_hist, r_hist, conv = _bregman_chw_fast(
@@ -633,7 +637,7 @@ def spectral_notch_prefilter(img: np.ndarray, z_thresh: float = 7.0) -> Tuple[np
     med = float(np.median(v))
     mad = float(np.median(np.abs(v - med))) / 0.67448975 + 1e-6
     z = (diff - med) / mad
-    spikes = valid & (z > z_thresh) & (diff > 1.7)
+    spikes = valid & (z > z_thresh) & (diff > 1.55)
     if not np.any(spikes):
         return arr, False
 
@@ -641,9 +645,30 @@ def spectral_notch_prefilter(img: np.ndarray, z_thresh: float = 7.0) -> Tuple[np
     if len(coords) > 10:
         coords = coords[np.argsort(z[spikes])[-10:]]
 
-    mask = np.ones((h, hw), dtype=np.float32)
-    inv_2s2 = np.float32(1.0 / (2.0 * 2.2 * 2.2))
+    # Fundamental spikes + harmonic overtones (m = 2, 3) created by [0, 1] clipping
+    all_notches = []
     for sy, sx in coords:
+        all_notches.append((int(sy), int(sx), 2.5))
+        fy = int(sy) - cy
+        fx = int(sx)
+        for m in (2, 3):
+            hy = cy + m * fy
+            hx = m * fx
+            if hx >= hw:
+                hx = w - hx
+                hy = cy - (hy - cy)
+            hy = hy % h
+            if 0 <= hx < hw and 0 <= hy < h:
+                y0, y1 = max(0, hy - 2), min(h, hy + 3)
+                x0, x1 = max(0, hx - 2), min(hw, hx + 3)
+                sub_z = z[y0:y1, x0:x1]
+                if sub_z.size > 0 and float(np.max(sub_z)) > 2.6:
+                    bi = np.unravel_index(int(np.argmax(sub_z)), sub_z.shape)
+                    all_notches.append((y0 + int(bi[0]), x0 + int(bi[1]), 2.2))
+
+    mask = np.ones((h, hw), dtype=np.float32)
+    for sy, sx, sig_n in all_notches:
+        inv_2s2 = np.float32(1.0 / (2.0 * sig_n * sig_n))
         d2 = (yy - sy) ** 2 + (xx - sx) ** 2
         mask *= (np.float32(1.0) - np.exp(-d2 * inv_2s2))
 
@@ -734,11 +759,26 @@ def homomorphic_rof_denoise(
                 weight_history=[0.0],
                 residual_history=[0.0],
             )
-        rel_map = np.clip((local_sig / np.float32(rms_sig)) ** np.float32(1.35), np.float32(0.20), np.float32(3.5))
+        # Tight 3x3 (radius=1) O(1) 2D-DP Kuan local feature detector: protects thin
+        # dark features (2-3px eyebrows, eyes, mustache) without averaging them out.
+        mean_y = _box_mean_2d(gray, radius=1)
+        var_y = np.maximum(_box_mean_2d(gray * gray, radius=1) - mean_y * mean_y, np.float32(1e-7))
+        sig_m_g2 = np.float32((sigma_m * sigma_m) / (3.0 if not is_2d else 1.0))
+        noise_var_y = np.float32(1.30) * sig_m_g2 * (mean_y * mean_y)
+        k_feat = np.clip(
+            (var_y - noise_var_y) / (var_y * (np.float32(1.0) + sig_m_g2) + np.float32(1e-7)),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        feat_protect = np.float32(1.0) - np.float32(0.82) * k_feat
+
+        # Quadratic MAP intensity-weighted speckle map: drops to 0.08x on dark/midtone
+        # faces (preserving eyebrows/mustache) while boosting to 3.8x on bright walls!
+        rel_map = np.clip((local_sig / np.float32(rms_sig)) ** np.float32(1.75), np.float32(0.08), np.float32(3.8))
         edge_map = np.empty_like(work)
-        edge_map[:] = rel_map[None, :, :]
+        edge_map[0] = np.clip(rel_map * feat_protect, np.float32(0.05), np.float32(3.8))
         if used_klt and c_dim == 3:
-            edge_map[1] = np.clip(rel_map * np.float32(1.25), np.float32(0.30), np.float32(4.0))
+            edge_map[1] = np.clip(rel_map * np.float32(1.30), np.float32(0.25), np.float32(4.2))
             edge_map[2] = edge_map[1]
     else:
         # Uncorrelated RGB: build per-channel intensity-adaptive speckle maps
@@ -764,8 +804,12 @@ def homomorphic_rof_denoise(
             )
 
     ests_c = np.array([estimate_noise_std_calibrated(work[c]) for c in range(c_dim)], dtype=np.float32)
-    scale_corr = float(np.clip(rms_sig / max(float(np.mean(ests_c)), 1e-6), 0.90, 1.35))
+    scale_corr = float(np.clip(rms_sig / max(float(np.mean(ests_c)), 1e-6), 0.90, 1.30))
     targets = ests_c * np.float32(scale_corr)
+    if used_klt and c_dim == 3:
+        targets[0] *= np.float32(0.94)
+        targets[1] *= np.float32(1.05)
+        targets[2] *= np.float32(1.05)
 
     w_breg = (np.float32(3.0) * np.maximum(targets, np.float32(1e-7))).astype(np.float32)
     bufs = _alloc_buffers(work.shape, work.dtype)
@@ -837,6 +881,24 @@ def homomorphic_rof_denoise(
         )
         np.clip(restored, 0.0, 1.0, out=restored)
 
+    # Spatially-adaptive (local_sig) Pilot-Guided Wiener-NLM for natural images:
+    # Restores natural facial features & skin texture (low/mid local_sig) without
+    # leaking speckle grain back onto bright flat walls (high local_sig).
+    if used_klt and rms_sig > 1e-4:
+        gray_p = np.clip(restored.mean(axis=2), np.float32(0.06), np.float32(1.0))
+        sig_m_p = float(np.mean(targets)) / max(float(np.mean(gray_p)), 0.15)
+        s_map_p = np.float32(sig_m_p) * gray_p
+        restored = pilot_guided_wiener_nlm(
+            arr,
+            restored,
+            sigma=float(np.mean(targets)),
+            search_radius=4,
+            patch_radius=1,
+            h_scale=0.30,
+            only_natural=True,
+            sigma_map=s_map_p,
+        )
+
     return restored.astype(orig_dtype, copy=False), AdaptiveResult(
         regime="homomorphic_speckle",
         regime_label=REGIME_LABELS["homomorphic_speckle"],
@@ -885,6 +947,15 @@ def poisson_anscombe_rof_denoise(noisy_img: np.ndarray) -> Tuple[np.ndarray, Ada
     z_den, info = bregman_rof_denoise(
         z, bregman_mult=3.0, max_steps=6, use_klt=True, guided_chroma=True, clip_01=False
     )
+
+    # Apply Pilot-Guided Wiener-NLM in the homoscedastic Anscombe domain (unit variance)
+    if z.ndim == 3 and info.estimated_std > 1e-4:
+        z_lo = float(np.min(z))
+        z_span = max(float(np.max(z)) - z_lo, 1e-4)
+        z_n = (z - np.float32(z_lo)) / np.float32(z_span)
+        zd_n = np.clip((z_den - np.float32(z_lo)) / np.float32(z_span), 0.0, 1.0)
+        z_ref = pilot_guided_wiener_nlm(z_n, zd_n, sigma=info.estimated_std / z_span)
+        z_den = z_ref * np.float32(z_span) + np.float32(z_lo)
 
     z_min = np.float32(1.2247449)
     z_safe = np.maximum(z_den, z_min)
@@ -1014,6 +1085,7 @@ def pilot_guided_wiener_nlm(
     patch_radius: int = 2,
     h_scale: float = 0.35,
     only_natural: bool = True,
+    sigma_map: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Information-Preserving Collaborative 2D-DP Non-Local Means with Adaptive
@@ -1062,7 +1134,13 @@ def pilot_guided_wiener_nlm(
     center_p = pad_p[:, s_rad:s_rad + h, s_rad:s_rad + w]
     center_f = pad_f[:, s_rad:s_rad + h, s_rad:s_rad + w]
 
-    h2 = np.float32(max((h_scale * sigma) ** 2, 1e-6))
+    if sigma_map is not None:
+        s_map = np.maximum(np.asarray(sigma_map, dtype=np.float32), np.float32(1e-4))
+        h2_map = np.maximum((np.float32(h_scale) * s_map) ** 2, np.float32(1e-6))
+        sig2_map = s_map * s_map
+    else:
+        h2_map = np.float32(max((h_scale * sigma) ** 2, 1e-6))
+        sig2_map = np.float32(sigma * sigma)
 
     acc = center_f.copy()
     w_sum = np.ones((h, w), dtype=np.float32)
@@ -1081,7 +1159,7 @@ def pilot_guided_wiener_nlm(
             diff_p = center_p - shifted_p
             d2 = np.sum(c_weights * (diff_p * diff_p), axis=0)
             patch_d2 = _box_mean_2d(d2, p_rad)
-            wt = np.exp(-patch_d2 / h2)
+            wt = np.exp(-patch_d2 / h2_map)
             shifted_f = pad_f[:, s_rad + dy:s_rad + dy + h, s_rad + dx:s_rad + dx + w]
             acc += shifted_f * wt[None, :, :]
             w_sum += wt
@@ -1089,18 +1167,24 @@ def pilot_guided_wiener_nlm(
 
     u_nlm = acc / np.maximum(w_sum[None, :, :], np.float32(1e-8))
 
-    # Effective matched sample count N_eff and residual NLM variance
+    # Effective matched sample count N_eff and spatially-adaptive residual NLM variance
     n_eff = (w_sum * w_sum) / np.maximum(w_sq_sum, np.float32(1e-8))
-    var_nlm = np.float32(sigma * sigma) / np.maximum(n_eff, np.float32(1.0))
+    var_nlm = sig2_map / np.maximum(n_eff, np.float32(1.0))
 
-    # Local pilot structural variance via O(1) 2D-DP
+    # Local structural variance from BOTH pilot and denoised NLM (unlocks face/texture
+    # recovery even if the TV pilot over-smoothed low-contrast facial features!)
     luma_p = p_chw[0]
     mu_p = _box_mean_2d(luma_p, 2)
-    var_sig = np.maximum(_box_mean_2d(luma_p * luma_p, 2) - mu_p * mu_p, np.float32(0.0))
+    var_p = np.maximum(_box_mean_2d(luma_p * luma_p, 2) - mu_p * mu_p, np.float32(0.0))
+
+    luma_n = u_nlm[0]
+    mu_n = _box_mean_2d(luma_n, 2)
+    var_n = np.maximum(_box_mean_2d(luma_n * luma_n, 2) - mu_n * mu_n - var_nlm, np.float32(0.0))
+    var_sig = np.maximum(var_p, var_n)
 
     match_conf = np.clip((n_eff - np.float32(1.5)) / np.float32(6.0), np.float32(0.0), np.float32(1.0))
-    wiener = var_sig / (var_sig + np.float32(1.1) * var_nlm + np.float32(1e-8))
-    alpha_luma = np.float32(0.88) * wiener * match_conf
+    wiener = var_sig / (var_sig + np.float32(1.05) * var_nlm + np.float32(1e-8))
+    alpha_luma = np.float32(0.90) * wiener * match_conf
 
     out_w = p_chw.copy()
     if used_klt and c_dim == 3:
@@ -1286,11 +1370,7 @@ def adaptive_rof_denoise(
         return homomorphic_rof_denoise(noisy_img)
 
     if chosen == "anscombe_poisson":
-        out, info = poisson_anscombe_rof_denoise(noisy_img)
-        if out.ndim == 3 and info.estimated_std > 1e-4:
-            sig_img = estimate_noise_std_calibrated(noisy_img)
-            out = pilot_guided_wiener_nlm(noisy_img, out, sigma=sig_img)
-        return out, info
+        return poisson_anscombe_rof_denoise(noisy_img)
 
     if chosen == "tgv2":
         est = estimate_noise_std_calibrated(noisy_img)

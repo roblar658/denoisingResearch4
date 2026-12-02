@@ -36,6 +36,18 @@ def _short_label(name: str) -> str:
     return name.split(". ", 1)[-1].split(" (", 1)[0]
 
 
+def _short_regime(label: str) -> str:
+    mapping = {
+        "KLT-Bregman + Wiener-NLM": "KLT-Breg+NLM",
+        "Bitpacked SWAR + TV-L1": "SWAR+TV-L1",
+        "Harmonisk rFFT Notch + Bregman": "rFFT-Notch",
+        "Heteroskedastisk KLT-Bregman": "Hetero-Breg+NLM",
+        "Anscombe VST + Bregman": "Anscombe+NLM",
+        "2. ordens TGV": "TGV2",
+    }
+    return mapping.get(label, label[:16])
+
+
 def render_results_figure(
     clean: np.ndarray,
     results: List[NoiseRunResult],
@@ -58,12 +70,14 @@ def render_results_figure(
         step = 3 if compare_classic else 2
         c0 = (idx % 2) * step
 
+        fs_tile = 6.8 if compare_classic else 8.0
         ax_noisy = axes[row, c0]
         ax_noisy.imshow(res.noisy, cmap=cmap, vmin=0.0, vmax=1.0)
         ax_noisy.set_title(
-            f"{res.name}\nNoisy: {res.noisy_psnr:.1f} dB | SSIM {res.noisy_ssim:.2f} | EPI {res.noisy_epi:.2f}",
-            fontsize=8.5,
+            f"{res.name}\n{res.noisy_psnr:.1f}dB | S:{res.noisy_ssim:.2f} E:{res.noisy_epi:.2f}",
+            fontsize=fs_tile,
             fontweight="bold",
+            pad=3,
         )
         ax_noisy.axis("off")
 
@@ -72,9 +86,10 @@ def render_results_figure(
             cls_gain = res.classic_psnr - res.noisy_psnr
             ax_cls.imshow(res.classic_denoised, cmap=cmap, vmin=0.0, vmax=1.0)
             ax_cls.set_title(
-                f"Klassisk: {res.classic_psnr:.1f} dB ({cls_gain:+.1f})\nSSIM {res.classic_ssim:.2f} | EPI {res.classic_epi:.2f}",
-                fontsize=8,
+                f"Klassisk: {res.classic_psnr:.1f}dB ({cls_gain:+.1f})\nS:{res.classic_ssim:.2f} | E:{res.classic_epi:.2f}",
+                fontsize=fs_tile,
                 color="#555555",
+                pad=3,
             )
             ax_cls.axis("off")
             ax_imp = axes[row, c0 + 2]
@@ -82,23 +97,17 @@ def render_results_figure(
             ax_imp = axes[row, c0 + 1]
 
         imp_gain = res.improved_psnr - res.noisy_psnr
-        delta_cls = res.improved_psnr - res.classic_psnr
         ax_imp.imshow(res.improved_denoised, cmap=cmap, vmin=0.0, vmax=1.0)
-        if compare_classic:
-            title_imp = (
-                f"Forbedret: {res.improved_psnr:.1f} dB | SSIM {res.improved_ssim:.2f} | EPI {res.improved_epi:.2f}\n"
-                f"{res.regime_label} | {res.improved_ms:.0f} ms"
-            )
-        else:
-            title_imp = (
-                f"Forbedret: {res.improved_psnr:.1f} dB | SSIM {res.improved_ssim:.2f} | EPI {res.improved_epi:.2f}\n"
-                f"{res.regime_label} | {res.improved_ms:.0f} ms"
-            )
+        title_imp = (
+            f"Forb: {res.improved_psnr:.1f}dB | S:{res.improved_ssim:.2f} E:{res.improved_epi:.2f}\n"
+            f"{_short_regime(res.regime_label)} ({res.improved_ms:.0f}ms)"
+        )
         ax_imp.set_title(
             title_imp,
-            fontsize=8,
+            fontsize=fs_tile,
             fontweight="bold",
             color="darkgreen" if imp_gain > 0 else "darkred",
+            pad=3,
         )
         ax_imp.axis("off")
 
@@ -119,8 +128,8 @@ def render_results_figure(
             f"Tid: {total_wall_ms:.0f} ms ({speedup:.1f}x parallell)"
         )
 
-    fig.suptitle(title_str, fontsize=11.5, fontweight="bold")
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.96))
+    fig.suptitle(title_str, fontsize=10.5, fontweight="bold", y=0.985)
+    fig.subplots_adjust(left=0.015, right=0.985, top=0.915, bottom=0.015, wspace=0.14, hspace=0.34)
     return fig
 
 
@@ -174,7 +183,7 @@ def render_graphs_figure(
     ax1.set_ylabel("PSNR (dB)")
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels, rotation=22, ha="right", fontsize=8.5)
-    ax1.set_ylim(0, max(imp_psnrs + cls_psnrs + noisy_psnrs) * 1.16 + 2.0)
+    ax1.set_ylim(0, max(imp_psnrs + cls_psnrs + noisy_psnrs) * 1.24 + 2.5)
     ax1.grid(axis="y", linestyle="--", alpha=0.4)
     ax1.legend(loc="upper right", fontsize=8.5)
 
@@ -186,18 +195,22 @@ def render_graphs_figure(
         bars_d = ax2.barh(x, deltas, color=bar_cols, alpha=0.9)
         ax2.axvline(0.0, color="black", linewidth=1.0)
         max_abs = max(abs(d) for d in deltas) if deltas else 1.0
+        max_pos = max(max(deltas), 1.0) if deltas else 1.0
+        min_neg = min(min(deltas), 0.0) if deltas else 0.0
         for bar, d, r in zip(bars_d, deltas, results):
-            offset = max_abs * 0.025 if d >= 0 else -max_abs * 0.025
+            # Always place text to the right of max(d, 0) so it NEVER collides with y-axis labels!
+            x_txt = max(d, 0.0) + max_pos * 0.025
             ax2.text(
-                d + offset,
+                x_txt,
                 bar.get_y() + bar.get_height() / 2,
-                f"{d:+.2f} dB  [{r.regime_label}]",
+                f"{d:+.2f} dB [{_short_regime(r.regime_label)}]",
                 va="center",
-                ha="left" if d >= 0 else "right",
-                fontsize=8,
+                ha="left",
+                fontsize=7.5,
                 fontweight="bold",
+                color="#145a32" if d >= 0 else "#922b21",
             )
-        ax2.set_xlim(min(0.0, min(deltas) - max_abs * 0.35), max(deltas) * 1.55 + 1.0)
+        ax2.set_xlim(min_neg - max_pos * 0.08, max_pos * 1.72 + 1.5)
         ax2.set_title("Netto PSNR-forbedring over Klassisk Auto-ROF (+dB)", fontsize=10.5, fontweight="bold")
         ax2.set_xlabel("Forbedring (dB)")
     else:
@@ -233,14 +246,14 @@ def render_graphs_figure(
                 markersize=4.5,
                 linewidth=1.6,
                 color=colors[idx],
-                label=f"{labels[idx]} ({r.regime_label})",
+                label=f"{labels[idx]} ({_short_regime(r.regime_label)})",
             )
     ax3.axhline(1.0, color="black", linestyle="--", linewidth=1.2, label=r"Mål ($\sigma_r = \hat{\sigma}$)")
     ax3.set_title(r"Konvergens per steg ($\sigma_r / \hat{\sigma}$)", fontsize=10.5, fontweight="bold")
     ax3.set_xlabel("Steg / syklus")
     ax3.set_ylabel(r"Normalisert residual ($\sigma_r / \hat{\sigma}$)")
     ax3.grid(True, linestyle="--", alpha=0.4)
-    ax3.legend(loc="best", fontsize=7.0, ncol=1)
+    ax3.legend(loc="upper right", fontsize=6.8, ncol=1, framealpha=0.88)
 
     # Panel 4: Runtime breakdown
     ax4 = axes[1, 1]
@@ -275,10 +288,10 @@ def render_graphs_figure(
     ax4.set_yticklabels(labels, fontsize=8.5)
     ax4.invert_yaxis()
     ax4.set_xlabel("Tid (ms)")
-    ax4.set_xlim(0, max_t * 1.24)
+    ax4.set_xlim(0, max_t * 1.36)
     ax4.set_title("Kjøretid per støytype vs. total parallell tid", fontsize=10.5, fontweight="bold")
     ax4.grid(axis="x", linestyle="--", alpha=0.4)
-    ax4.legend(loc="lower right", fontsize=8.5)
+    ax4.legend(loc="upper right", fontsize=7.8, framealpha=0.88)
 
     avg_imp_gain = float(np.mean([imp_psnrs[i] - noisy_psnrs[i] for i in range(len(results))]))
     avg_cls_gain = float(np.mean([cls_psnrs[i] - noisy_psnrs[i] for i in range(len(results))]))
@@ -288,10 +301,11 @@ def render_graphs_figure(
         f"Forbedret ROF Grafresultater — Snitt gevinst: {avg_imp_gain:+.2f} dB "
         f"(Klassisk: {avg_cls_gain:+.2f} dB, netto {avg_imp_gain - avg_cls_gain:+.2f} dB) | "
         f"Speedup: {speedup:.1f}x ({total_wall_ms:.0f} ms)",
-        fontsize=11.5,
+        fontsize=10.5,
         fontweight="bold",
+        y=0.985,
     )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.95))
+    fig.tight_layout(pad=1.5, w_pad=2.0, h_pad=2.0, rect=(0.01, 0.01, 0.99, 0.94))
     return fig
 
 

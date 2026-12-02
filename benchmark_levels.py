@@ -75,6 +75,9 @@ def render_multilevel_figure(
         ax.set_title(name, fontsize=10, fontweight="bold")
         ax.set_xlabel(r"Støystyrke ($\sigma$)")
         ax.set_ylabel("PSNR (dB)")
+        y_lo = min(p_noisy_f + p_cls_f + p_imp_f)
+        y_hi = max(p_noisy_f + p_cls_f + p_imp_f)
+        ax.set_ylim(max(0.0, y_lo - 2.0), y_hi + max(3.5, (y_hi - y_lo) * 0.16))
         ax.set_xticks(strengths)
         ax.grid(True, linestyle="--", alpha=0.4)
         if idx == 0:
@@ -86,10 +89,11 @@ def render_multilevel_figure(
         f"Fler-nivå støytest ({image_label}) — Forbedret vs Klassisk ROF "
         f"(snitt netto løft: {mean_delta:+.2f} dB over {len(strengths)} nivåer | "
         f"total tid: {total_wall:.0f} ms)",
-        fontsize=12,
+        fontsize=10.5,
         fontweight="bold",
+        y=0.985,
     )
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    fig.tight_layout(pad=1.4, w_pad=1.6, h_pad=1.8, rect=(0.01, 0.01, 0.99, 0.93))
     return fig
 
 
